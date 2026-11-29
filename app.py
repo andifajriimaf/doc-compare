@@ -1,11 +1,36 @@
 import base64
 import io
+import os
 import re
 import difflib
-import os
 import threading
 
 from flask import Flask, request, jsonify, send_from_directory
+
+
+def _load_dotenv(path=".env"):
+    """Read KEY=VALUE lines from .env (next to app.py) into os.environ.
+
+    Used for GEMINI_API_KEY so the key is set once in a file instead of
+    being re-entered every terminal session. Variables already set in the
+    environment take precedence.
+    """
+    env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+    if not os.path.exists(env_file):
+        return
+    with open(env_file, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and os.environ.get(k) is None:
+                os.environ[k] = v
+
+
+_load_dotenv()
 
 app = Flask(__name__, static_folder="static", static_url_path="")
 

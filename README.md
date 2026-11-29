@@ -89,28 +89,20 @@ lebih akurat, terutama spasi dan tanda baca kecil seperti titik.
 
 1. Buka <https://aistudio.google.com/apikey>, login akun Google, klik **Create API key**.
    Gratis, tidak perlu langganan.
-2. Pasang key di terminal yang sama, sebelum menjalankan aplikasi:
+2. Isi key lewat file `.env` — cukup sekali, berlaku selama file-nya ada:
 
-Windows (Command Prompt):
+   - Salin `.env.example` jadi `.env` (di dalam folder project).
+   - Buka `.env` dengan notepad/editor, isi key di baris `GEMINI_API_KEY=` lalu simpan.
+   - Aplikasi otomatis membaca `.env` saat dijalankan, jadi tidak perlu set
+     apa pun di terminal lagi.
 
-```
-set GEMINI_API_KEY=isi_key_kamu
-```
+   Cara lama lewat terminal juga masih jalan (env var di terminal menimpa isi
+   `.env`): `set GEMINI_API_KEY=isi_key_kamu` (Command Prompt),
+   `$env:GEMINI_API_KEY="isi_key_kamu"` (PowerShell),
+   `export GEMINI_API_KEY=isi_key_kamu` (Mac/Linux).
 
-Windows (PowerShell):
-
-```
-$env:GEMINI_API_KEY="isi_key_kamu"
-```
-
-Mac/Linux:
-
-```
-export GEMINI_API_KEY=isi_key_kamu
-```
-
-Key hanya berlaku di jendela terminal itu, jadi ulangi tiap kali membuka terminal baru.
-Jangan simpan key di dalam file project atau membagikannya ke orang lain.
+File `.env` tidak ikut ter-upload ke git (sudah masuk `.gitignore`) —
+jangan bagikan isinya ke orang lain atau commit ke mana pun.
 
 Tanpa key, aplikasi tetap jalan memakai OCR cadangan (RapidOCR) yang kurang akurat.
 PDF yang punya teks asli, Word, dan TXT tidak memakai OCR, jadi tidak terpengaruh.
@@ -148,7 +140,7 @@ Buka <http://localhost:8000> di browser. Untuk menghentikan, tekan Ctrl+C di ter
 | Halaman tidak bisa dibuka | Aplikasi belum jalan atau terminalnya sudah ditutup. Jalankan lagi langkah 5. |
 | Port 8000 sudah dipakai | Tutup aplikasi lain yang memakai port 8000, atau ganti angka `port=8000` di baris terakhir `app.py`. |
 | Muncul peringatan kuning "OCR akurat (Gemini) sedang gagal" | Server Gemini sedang penuh atau kuota gratis habis. Tunggu sebentar lalu klik Bandingkan lagi. |
-| Teks gambar terbaca tanpa spasi | API key belum terpasang di terminal yang menjalankan aplikasi. Ulangi langkah 4 lalu langkah 5. |
+| Teks gambar terbaca tanpa spasi | API key belum terbaca: cek `.env` sudah ada di folder project dan baris `GEMINI_API_KEY=` sudah diisi, lalu jalankan ulang aplikasi. |
 | Tampilan tidak berubah setelah update | Browser masih memakai halaman lama. Tekan Ctrl+Shift+R. |
 
 ## Catatan
