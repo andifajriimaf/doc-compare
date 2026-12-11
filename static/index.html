@@ -226,6 +226,8 @@ document.getElementById('compareBtn').onclick = async () => {
   if (document.getElementById('normalize').checked) fd.append('normalize', '1');
   document.getElementById('error').textContent = '';
   document.getElementById('loading').hidden = false;
+  const lock = on => ['compareBtn', 'normalize', 'resetBtn'].forEach(id => document.getElementById(id).disabled = on);
+  lock(true);
   document.getElementById('result').hidden = true;
   const job = Date.now().toString(36) + Math.random().toString(36).slice(2);
   fd.append('job', job);
@@ -251,6 +253,7 @@ document.getElementById('compareBtn').onclick = async () => {
   } finally {
     clearInterval(timer);
     document.getElementById('loading').hidden = true;
+    lock(false);
   }
 };
 
