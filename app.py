@@ -352,6 +352,13 @@ def snap_to_local(g_lines, l_lines, img):
 
 
 PROGRESS = {}
+CANCELLED = set()
+RESULTS = {}  # job -> page images of the last few comparisons, for the Excel crops
+OCR_LOCK = threading.Lock()
+
+
+class Cancelled(Exception):
+    pass
 
 
 def progress(frac, msg):
@@ -359,6 +366,8 @@ def progress(frac, msg):
     job = getattr(OCR_STATE, "job", None)
     if not job:
         return
+    if job in CANCELLED:
+        raise Cancelled()
     lo, hi, label = OCR_STATE.window
     page = getattr(OCR_STATE, "page", None)
     if page:
@@ -392,7 +401,8 @@ def ocr_pil(img):
 
 def ocr_pil_uncached(img):
     progress(0.05, "mendeteksi posisi teks")
-    local = local_ocr(img)
+    with OCR_LOCK:
+        local = local_ocr(img)
     progress(0.4, "membaca teks dengan Gemini")
     g = gemini_ocr(img)
     progress(0.95, "mencocokkan posisi kata")
@@ -428,14 +438,13 @@ def extract_pdf(file_bytes):
     """Returns (pieces, pages). pieces = [(text, box_or_None)] where box is
     (page_index, [x0,y0,x1,y1]) in rendered-image pixels."""
     import pymupdf
-    pieces, pages = [], []
+    pieces, pages, scans = [], [], []
     with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
         total = min(len(doc), MAX_PAGES)
         for pno, page in enumerate(doc):
             if pno >= MAX_PAGES:
                 break
-            OCR_STATE.page = (pno, total)
-            progress(0, "membaca halaman")
+            progress(0.1 * pno / total, f"membaca halaman {pno + 1} dari {total}")
             words = page.get_text("words")
             pix = page.get_pixmap(dpi=RENDER_DPI)
             scale = pix.width / page.rect.width
@@ -453,11 +462,38 @@ def extract_pdf(file_bytes):
                     box = [w[0] * scale, w[1] * scale, w[2] * scale, w[3] * scale]
                     pieces.append((w[4], (pno, box)))
             else:
-                # scanned page -> OCR on the rendered pixels
+                # scanned page -> OCR on the rendered pixels, filled in below
                 from PIL import Image
-                img = Image.open(io.BytesIO(pix.tobytes("png")))
-                pieces.extend(line_pieces(ocr_pil(img), pno))
+                scans.append((len(pieces), pno, Image.open(io.BytesIO(pix.tobytes("png")))))
+    if scans:
+        OCR_STATE.page = None
+        results = ocr_many([img for _, _, img in scans])
+        for (at, pno, _), lines in reversed(list(zip(scans, results))):
+            pieces[at:at] = line_pieces(lines, pno)
     return pieces, pages
+
+
+def ocr_many(images):
+    """OCR several pages at once; the slow part is waiting on the vision API."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def work(img):
+        OCR_STATE.job, OCR_STATE.fallback = None, False
+        return ocr_pil(img), OCR_STATE.fallback
+
+    out = [None] * len(images)
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        futures = {pool.submit(work, img): i for i, img in enumerate(images)}
+        progress(0.1, f"membaca teks {len(images)} halaman dengan Gemini")
+        for done, f in enumerate(as_completed(futures), 1):
+            out[futures[f]], fb = f.result()
+            OCR_STATE.fallback = OCR_STATE.fallback or fb
+            progress(0.1 + 0.9 * done / len(images),
+                     f"membaca teks dengan Gemini, {done} dari {len(images)} halaman selesai")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return out
 
 
 def extract_docx(file_bytes):
@@ -568,16 +604,40 @@ def tokenize(pieces):
     return tokens, geom
 
 
-HEADING_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,3})*[.)])\s*(\S.*)$")
+HEADING_RE = re.compile(
+    r"^\s*\(?(\d{1,3}(?:\.\d{1,3})*|[A-Za-z]|[IVXL]{2,7}|[ivxl]{2,7})([.)])\s+(\S.*)$")
+
+
+def heading_kind(num, seen):
+    """Numbering style of a heading: digits by depth, letters, or roman."""
+    if num[0].isdigit():
+        return f"digit{num.count('.')}"
+    if len(num) > 1:
+        return "ROMAN" if num.isupper() else "roman"
+    if num in "IVX" and "ALPHA" not in seen:
+        return "ROMAN"
+    if num in "ivx" and "alpha" not in seen:
+        return "roman"
+    return "ALPHA" if num.isupper() else "alpha"
 
 
 def token_points(tokens):
-    """For each token, the numbered heading ("1. JUDUL") it falls under."""
+    """For each token, the heading it falls under ("1. JUDUL > a. Sub").
+    Numbering styles nest in the order they first show up in the document."""
     points, cur, i = [], "", 0
+    seen, stack = [], []
     for line in "".join(tokens).split("\n"):
         m = HEADING_RE.match(line)
         if m:
-            cur = f"{m.group(1)} {m.group(2).strip()}"[:90]
+            kind = heading_kind(m.group(1), seen)
+            if kind.startswith("digit") and not any(k.startswith("digit") for k in seen):
+                seen += [f"digit{d}" for d in range(4)]
+            elif kind not in seen:
+                seen.append(kind)
+            level = seen.index(kind)
+            stack = [(l, t) for l, t in stack if l < level]
+            stack.append((level, f"{m.group(1)}{m.group(2)} {m.group(3).strip()}"[:70]))
+            cur = " > ".join(t for _, t in stack)
         end = len(line) + 1
         while i < len(tokens) and end > 0:
             points.append(cur)
@@ -613,6 +673,10 @@ def compare():
         fb2 = OCR_STATE.fallback
         OCR_STATE.page, OCR_STATE.window = None, (93, 100, "")
         progress(0, "Membandingkan teks")
+    except Cancelled:
+        PROGRESS.pop(job, None)
+        CANCELLED.discard(job)
+        return jsonify({"error": "Dibatalkan"}), 499
     except ValueError as e:
         PROGRESS.pop(job, None)
         return jsonify({"error": str(e)}), 400
@@ -648,25 +712,37 @@ def compare():
         text2 = "".join(t2)
 
     # run diff, collecting page boxes per side
-    sm = difflib.SequenceMatcher(a=t1, b=t2, autojunk=False)
+    if request.form.get("nocase") == "1":
+        sm = difflib.SequenceMatcher(a=[t.casefold() for t in t1], b=[t.casefold() for t in t2],
+                                     autojunk=False)
+    else:
+        sm = difflib.SequenceMatcher(a=t1, b=t2, autojunk=False)
     chunks, stats = [], {"equal": 0, "replace": 0, "insert": 0, "delete": 0}
+    n = 0
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         stats[tag] += 1
         chunks.append({"tag": tag, "a": "".join(d1[i1:i2]), "b": "".join(d2[j1:j2])})
         if tag == "equal":
             continue
+        n += 1
+        chunks[-1]["n"] = n
         chunks[-1]["point"] = p1[min(i1, len(p1) - 1)] if p1 else ""
         chunks[-1]["note"] = explain(tag, chunks[-1]["a"], chunks[-1]["b"])
         for g in g1[i1:i2]:
             if g and g[0] < len(pages1):
-                pages1[g[0]]["boxes"].append(g[1])
+                pages1[g[0]]["boxes"].append({"b": g[1], "n": n})
         for g in g2[j1:j2]:
             if g and g[0] < len(pages2):
-                pages2[g[0]]["boxes"].append(g[1])
+                pages2[g[0]]["boxes"].append({"b": g[1], "n": n})
 
     stats["changed_regions"] = stats["replace"] + stats["insert"] + stats["delete"]
     PROGRESS.pop(job, None)
+    if job:
+        while len(RESULTS) >= 5:
+            RESULTS.pop(next(iter(RESULTS)))
+        RESULTS[job] = (pages1, pages2)
     return jsonify({
+        "job": job,
         "file1": {"name": f1.filename, "type": kind1, "chars": len(text1)},
         "file2": {"name": f2.filename, "type": kind2, "chars": len(text2)},
         "text1": text1, "text2": text2,
@@ -683,6 +759,40 @@ def get_progress(job):
     return jsonify(PROGRESS.get(job) or {"pct": 0, "msg": "Mengirim file"})
 
 
+@app.post("/api/cancel/<job>")
+def cancel(job):
+    if job in PROGRESS:
+        CANCELLED.add(job)
+    return jsonify({"ok": True})
+
+
+def defect_crop(pages, n):
+    """PNG of the page area around defect n with its boxes outlined, or None."""
+    from PIL import Image, ImageDraw
+    for p in pages:
+        boxes = [b["b"] for b in p["boxes"] if b["n"] == n]
+        if not boxes:
+            continue
+        img = Image.open(io.BytesIO(base64.b64decode(p["image"]))).convert("RGB")
+        draw = ImageDraw.Draw(img)
+        for b in boxes:
+            draw.rectangle([b[0] - 2, b[1] - 2, b[2] + 2, b[3] + 2], outline=(220, 38, 38), width=2)
+        y0 = max(0, min(b[1] for b in boxes) - 28)
+        y1 = min(img.height, max(b[3] for b in boxes) + 28)
+        y1 = min(y1, y0 + 320)
+        cx = (min(b[0] for b in boxes) + max(b[2] for b in boxes)) / 2
+        half = max(260, (max(b[2] for b in boxes) - min(b[0] for b in boxes)) / 2 + 80)
+        x0, x1 = max(0, cx - half), min(img.width, cx + half)
+        crop = img.crop((int(x0), int(y0), int(x1), int(y1)))
+        if crop.width > 420:
+            crop = crop.resize((420, max(1, round(crop.height * 420 / crop.width))), Image.LANCZOS)
+        buf = io.BytesIO()
+        crop.save(buf, "PNG")
+        buf.seek(0)
+        return buf, crop.height
+    return None
+
+
 @app.post("/api/export")
 def export_xlsx():
     """Excel report: one defect per row, plus a summary sheet."""
@@ -694,13 +804,26 @@ def export_xlsx():
     ws = wb.active
     ws.title = "Defect"
     ws.append(["No", "Poin", "Keterangan", "Teks di Dok 1 (acuan)", "Teks di Dok 2"])
+    from openpyxl.drawing.image import Image as XlImage
+    pages = RESULTS.get(d.get("job") or "")
+    if pages and any(p["boxes"] for side in pages for p in side):
+        ws.cell(1, 6, "Gambar Dok 1")
+        ws.cell(1, 7, "Gambar Dok 2")
+    else:
+        pages = None
     n = 0
     for c in d.get("chunks", []):
         if c["tag"] != "equal":
             n += 1
             ws.append([n, c.get("point", ""), c.get("note", ""),
                        c.get("a", "").strip(), c.get("b", "").strip()])
-    for col, w in zip("ABCDE", (6, 36, 60, 40, 40)):
+            for col, side in zip("FG", pages or ()):
+                crop = defect_crop(side, c.get("n", n))
+                if crop:
+                    ws.add_image(XlImage(crop[0]), f"{col}{n + 1}")
+                    ws.row_dimensions[n + 1].height = max(ws.row_dimensions[n + 1].height or 0,
+                                                          crop[1] * 0.75 + 6)
+    for col, w in zip("ABCDEFG", (6, 36, 60, 40, 40, 60, 60)):
         ws.column_dimensions[col].width = w
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")

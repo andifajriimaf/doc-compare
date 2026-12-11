@@ -76,7 +76,15 @@
   .page-wrap { position: relative; margin-bottom: 12px; }
   .page-wrap img { width: 100%; display: block; border: 1px solid var(--border);
                    border-radius: 6px; }
-  .hl-box { position: absolute; border-radius: 2px; pointer-events: none; }
+  [hidden] { display: none !important; }
+  .hl-box { position: absolute; border-radius: 2px; cursor: help; }
+  .hl-box.first::before { content: attr(data-n); position: absolute; left: -2px; bottom: 100%;
+    font: 700 10px/1 sans-serif; color: #fff; white-space: nowrap; padding: 2px 4px; border-radius: 3px 3px 0 0; }
+  .hl-box.a.first::before { background: var(--del); }
+  .hl-box.b.first::before { background: var(--ins); color: #000; }
+  .hl-box.hot, .diffmark.hot { outline: 3px solid var(--accent) !important; }
+  .unified .line.note { cursor: pointer; }
+  .unified .line.note:hover { text-decoration: underline; }
   .hl-box.a { background: rgba(248,113,113,.10); outline: 1.5px solid var(--del); }
   .hl-box.b { background: rgba(52,211,153,.10); outline: 1.5px solid var(--ins); }
   .jumpbar { text-align: center; margin-bottom: 12px; }
@@ -116,6 +124,9 @@
     <label style="font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px">
       <input type="checkbox" id="normalize"> Abaikan beda spasi/enter
     </label>
+    <label style="font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px">
+      <input type="checkbox" id="nocase"> Abaikan huruf besar/kecil
+    </label>
     <button id="resetBtn" class="secondary">Reset</button>
   </div>
   <div class="error" id="error"></div>
@@ -123,6 +134,7 @@
     <div id="progMsg">Mengirim file</div>
     <div class="progbar"><div id="progFill"></div></div>
     <div id="progPct" style="font-weight:700">0%</div>
+    <button id="cancelBtn" class="secondary" style="margin-top:12px">Batal</button>
   </div>
   <div id="result" hidden>
     <div class="ocrwarn" id="ocrWarn" hidden></div>
@@ -224,9 +236,10 @@ document.getElementById('compareBtn').onclick = async () => {
   const fd = new FormData();
   fd.append('file1', files[1]); fd.append('file2', files[2]);
   if (document.getElementById('normalize').checked) fd.append('normalize', '1');
+  if (document.getElementById('nocase').checked) fd.append('nocase', '1');
   document.getElementById('error').textContent = '';
   document.getElementById('loading').hidden = false;
-  const lock = on => ['compareBtn', 'normalize', 'resetBtn'].forEach(id => document.getElementById(id).disabled = on);
+  const lock = on => ['compareBtn', 'normalize', 'nocase', 'resetBtn'].forEach(id => document.getElementById(id).disabled = on);
   lock(true);
   document.getElementById('result').hidden = true;
   const job = Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -237,6 +250,11 @@ document.getElementById('compareBtn').onclick = async () => {
     document.getElementById('progMsg').textContent = msg;
   };
   setProg(0, 'Mengirim file');
+  const ctl = new AbortController();
+  document.getElementById('cancelBtn').onclick = () => {
+    ctl.abort();
+    fetch('/api/cancel/' + job, {method: 'POST'}).catch(() => {});
+  };
   const timer = setInterval(async () => {
     try {
       const p = await (await fetch('/api/progress/' + job)).json();
@@ -244,12 +262,12 @@ document.getElementById('compareBtn').onclick = async () => {
     } catch (e) {}
   }, 700);
   try {
-    const res = await fetch('/api/compare', {method: 'POST', body: fd});
+    const res = await fetch('/api/compare', {method: 'POST', body: fd, signal: ctl.signal});
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Gagal membandingkan');
     render(data);
   } catch (e) {
-    document.getElementById('error').textContent = e.message;
+    document.getElementById('error').textContent = e.name === 'AbortError' ? 'Dibatalkan' : e.message;
   } finally {
     clearInterval(timer);
     document.getElementById('loading').hidden = true;
@@ -267,7 +285,7 @@ function buildPane(chunks, side) {
     let cls;
     if (side === 'a') cls = (c.tag === 'replace') ? 'd-rep' : 'd-del';
     else cls = (c.tag === 'replace') ? 'd-rep' : 'd-ins';
-    parts.push(`<span class="${cls} diffmark" title="${esc(c.note || '').replace(/"/g, '&quot;')}">${esc(text)}</span>`);
+    parts.push(`<span class="${cls} diffmark" data-n="${c.n}" title="${esc(c.note || '').replace(/"/g, '&quot;')}">${esc(text)}</span>`);
   }
   return parts.join('');
 }
@@ -284,22 +302,25 @@ function buildUnified(chunks) {
       }
       return;
     }
-    lines.push(`<div class="line note">${++n}. ${c.point ? '[' + esc(c.point) + '] ' : ''}${esc(c.note || '')}</div>`);
+    lines.push(`<div class="line note" data-n="${c.n}" title="Klik untuk lihat posisinya">${c.n}. ${c.point ? '[' + esc(c.point) + '] ' : ''}${esc(c.note || '')}</div>`);
     if (c.a) lines.push(`<div class="line del"><span class="sign">−</span>${esc(c.a)}</div>`);
     if (c.b) lines.push(`<div class="line ins"><span class="sign">+</span>${esc(c.b)}</div>`);
   });
   return lines.join('');
 }
 
-function buildOrigPages(pages, side) {
+function buildOrigPages(pages, side, notes) {
   if (!pages || !pages.length) return '';
+  const seen = new Set();
   let html = '<div class="origpages">';
   for (const p of pages) {
     html += `<div class="page-wrap"><img src="data:image/png;base64,${p.image}">`;
-    for (const b of p.boxes) {
+    for (const {b, n} of p.boxes) {
+      const first = seen.has(n) ? '' : ' first';
+      seen.add(n);
       const l = (b[0]/p.w*100).toFixed(3), t = (b[1]/p.h*100).toFixed(3);
       const w = ((b[2]-b[0])/p.w*100).toFixed(3), h = ((b[3]-b[1])/p.h*100).toFixed(3);
-      html += `<div class="hl-box ${side}" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%"></div>`;
+      html += `<div class="hl-box ${side}${first}" data-n="${n}" title="${n}. ${escAttr(notes[n] || '').replace(/"/g, '&quot;')}" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%"></div>`;
     }
     html += `</div>`;
   }
@@ -310,9 +331,9 @@ let lastData = null;
 document.getElementById('xlsBtn').onclick = async () => {
   if (!lastData) return;
   const name = (document.getElementById('xlsName').value.trim() || 'hasil-compare').replace(/\.xlsx$/i, '');
-  const {chunks, stats, file1, file2, identical} = lastData;
+  const {chunks, stats, file1, file2, identical, job} = lastData;
   const res = await fetch('/api/export', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({chunks, stats, file1, file2, identical, filename: name})});
+    body: JSON.stringify({chunks, stats, file1, file2, identical, job, filename: name})});
   if (!res.ok) { alert('Gagal membuat Excel'); return; }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(await res.blob());
@@ -345,14 +366,31 @@ function render(data) {
     <div class="stat"><b>${data.stats.delete}</b> hilang di dok 2</div>`;
   document.getElementById('body1').innerHTML = buildPane(data.chunks, 'a');
   document.getElementById('body2').innerHTML = buildPane(data.chunks, 'b');
-  document.getElementById('orig1').innerHTML = buildOrigPages(data.pages1, 'a')
+  const notes = {};
+  data.chunks.forEach(c => { if (c.n) notes[c.n] = c.note; });
+  document.getElementById('orig1').innerHTML = buildOrigPages(data.pages1, 'a', notes)
     || '<div style="color:var(--muted);font-size:13px;padding:10px">Format ini tidak punya posisi halaman (txt/docx).</div>';
-  document.getElementById('orig2').innerHTML = buildOrigPages(data.pages2, 'b')
+  document.getElementById('orig2').innerHTML = buildOrigPages(data.pages2, 'b', notes)
     || '<div style="color:var(--muted);font-size:13px;padding:10px">Format ini tidak punya posisi halaman (txt/docx).</div>';
   document.getElementById('uniBody').innerHTML = buildUnified(data.chunks);
   diffAnchors = document.querySelectorAll('#body2 .diffmark');
   diffIdx = -1;
   updatePos();
+}
+document.getElementById('uniBody').onclick = e => {
+  const line = e.target.closest('.line.note');
+  if (line) showDefect(line.dataset.n);
+};
+function showDefect(n) {
+  document.querySelectorAll('.hot').forEach(el => el.classList.remove('hot'));
+  let hits = document.querySelectorAll(`#origView .hl-box[data-n="${n}"]`);
+  if (hits.length) toggle('vOrig');
+  else { hits = document.querySelectorAll(`#sideView .diffmark[data-n="${n}"]`); toggle('vSide'); }
+  hits.forEach(el => el.classList.add('hot'));
+  for (const pane of ['#orig1', '#orig2', '#body1', '#body2']) {
+    const el = document.querySelector(`${pane} .hot`);
+    if (el) el.scrollIntoView({behavior: 'smooth', block: 'center'});
+  }
 }
 function updatePos() {
   document.getElementById('diffPos').textContent =
