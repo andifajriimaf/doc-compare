@@ -351,10 +351,51 @@ def snap_to_local(g_lines, l_lines, img):
     return out
 
 
+PROGRESS = {}
+
+
+def progress(frac, msg):
+    """Report how far the current document is (0-1) to the polling browser."""
+    job = getattr(OCR_STATE, "job", None)
+    if not job:
+        return
+    lo, hi, label = OCR_STATE.window
+    page = getattr(OCR_STATE, "page", None)
+    if page:
+        frac = (page[0] + frac) / page[1]
+        msg = f"{msg}, halaman {page[0] + 1} dari {page[1]}"
+    if len(PROGRESS) > 200:
+        PROGRESS.clear()
+    PROGRESS[job] = {"pct": round(lo + (hi - lo) * min(max(frac, 0), 1)),
+                     "msg": f"{label}: {msg}" if label else msg}
+
+
+OCR_CACHE = {}
+
+
 def ocr_pil(img):
-    """Returns a list of lines, each a list of (word, [x0,y0,x1,y1])."""
+    """Returns a list of lines, each a list of (word, [x0,y0,x1,y1]).
+    The same pixels always give the same reading: results are cached, since
+    the vision model is not perfectly repeatable between calls."""
+    import hashlib
+    key = hashlib.sha256(img.convert("RGB").tobytes() + str(img.size).encode()).hexdigest()
+    if key in OCR_CACHE:
+        return OCR_CACHE[key]
+    lines = ocr_pil_uncached(img)
+    # a fallback reading is not kept, so a later retry can do better
+    if not (os.environ.get("GEMINI_API_KEY") and OCR_STATE.fallback):
+        if len(OCR_CACHE) > 300:
+            OCR_CACHE.clear()
+        OCR_CACHE[key] = lines
+    return lines
+
+
+def ocr_pil_uncached(img):
+    progress(0.05, "mendeteksi posisi teks")
     local = local_ocr(img)
+    progress(0.4, "membaca teks dengan Gemini")
     g = gemini_ocr(img)
+    progress(0.95, "mencocokkan posisi kata")
     if not g and os.environ.get("GEMINI_API_KEY"):
         OCR_STATE.fallback = True
     if g:
@@ -389,9 +430,12 @@ def extract_pdf(file_bytes):
     import pymupdf
     pieces, pages = [], []
     with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
+        total = min(len(doc), MAX_PAGES)
         for pno, page in enumerate(doc):
             if pno >= MAX_PAGES:
                 break
+            OCR_STATE.page = (pno, total)
+            progress(0, "membaca halaman")
             words = page.get_text("words")
             pix = page.get_pixmap(dpi=RENDER_DPI)
             scale = pix.width / page.rect.width
@@ -549,15 +593,31 @@ def compare():
     f2 = request.files.get("file2")
     if not f1 or not f2:
         return jsonify({"error": "Upload dua file dulu (Dokumen 1 = acuan, Dokumen 2 = yang dicek)."}), 400
+    job = OCR_STATE.job = request.form.get("job", "")[:64]
     try:
         OCR_STATE.fallback = False
-        pieces1, pages1, kind1 = extract(f1.filename, f1.read())
+        OCR_STATE.page, OCR_STATE.window = None, (3, 48, "Dokumen 1")
+        progress(0, "membaca file")
+        raw1, raw2 = f1.read(), f2.read()
+        pieces1, pages1, kind1 = extract(f1.filename, raw1)
         fb1, OCR_STATE.fallback = OCR_STATE.fallback, False
-        pieces2, pages2, kind2 = extract(f2.filename, f2.read())
+        OCR_STATE.page, OCR_STATE.window = None, (48, 93, "Dokumen 2")
+        progress(0, "membaca file")
+        if raw1 == raw2 and f1.filename.rsplit(".", 1)[-1].lower() == f2.filename.rsplit(".", 1)[-1].lower():
+            # byte-identical files must never differ, whatever the OCR does
+            import copy
+            pieces2, pages2, kind2 = pieces1, copy.deepcopy(pages1), kind1
+            OCR_STATE.fallback = fb1
+        else:
+            pieces2, pages2, kind2 = extract(f2.filename, raw2)
         fb2 = OCR_STATE.fallback
+        OCR_STATE.page, OCR_STATE.window = None, (93, 100, "")
+        progress(0, "Membandingkan teks")
     except ValueError as e:
+        PROGRESS.pop(job, None)
         return jsonify({"error": str(e)}), 400
     except Exception as e:
+        PROGRESS.pop(job, None)
         return jsonify({"error": f"Gagal membaca file: {e}"}), 500
 
     norm = request.form.get("normalize") == "1"
@@ -605,6 +665,7 @@ def compare():
                 pages2[g[0]]["boxes"].append(g[1])
 
     stats["changed_regions"] = stats["replace"] + stats["insert"] + stats["delete"]
+    PROGRESS.pop(job, None)
     return jsonify({
         "file1": {"name": f1.filename, "type": kind1, "chars": len(text1)},
         "file2": {"name": f2.filename, "type": kind2, "chars": len(text2)},
@@ -615,6 +676,11 @@ def compare():
         "pages1": pages1, "pages2": pages2,
         "ocr_fallback": [n for n, fb in ((1, fb1), (2, fb2)) if fb],
     })
+
+
+@app.get("/api/progress/<job>")
+def get_progress(job):
+    return jsonify(PROGRESS.get(job) or {"pct": 0, "msg": "Mengirim file"})
 
 
 @app.post("/api/export")

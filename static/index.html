@@ -82,6 +82,9 @@
   .jumpbar { text-align: center; margin-bottom: 12px; }
   .jumpbar button { padding: 6px 12px; font-size: 12px; background: var(--panel);
                     border: 1px solid var(--border); color: var(--muted); }
+  .progbar { height: 10px; border-radius: 6px; background: rgba(127,127,127,.25);
+    max-width: 480px; margin: 12px auto; overflow: hidden; }
+  #progFill { height: 100%; width: 0; background: var(--accent); transition: width .4s; }
   .loading { text-align: center; color: var(--muted); padding: 30px; font-size: 14px; }
   @media (max-width: 800px) { .dropgrid, .diff-side { grid-template-columns: 1fr; } }
 </style>
@@ -116,7 +119,11 @@
     <button id="resetBtn" class="secondary">Reset</button>
   </div>
   <div class="error" id="error"></div>
-  <div id="loading" class="loading" hidden>Membaca dokumen (image/scanned PDF lewat OCR, bisa agak lama)…</div>
+  <div id="loading" class="loading" hidden>
+    <div id="progMsg">Mengirim file</div>
+    <div class="progbar"><div id="progFill"></div></div>
+    <div id="progPct" style="font-weight:700">0%</div>
+  </div>
   <div id="result" hidden>
     <div class="ocrwarn" id="ocrWarn" hidden></div>
     <div class="verdict" id="verdict"></div>
@@ -220,6 +227,20 @@ document.getElementById('compareBtn').onclick = async () => {
   document.getElementById('error').textContent = '';
   document.getElementById('loading').hidden = false;
   document.getElementById('result').hidden = true;
+  const job = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  fd.append('job', job);
+  const setProg = (pct, msg) => {
+    document.getElementById('progFill').style.width = pct + '%';
+    document.getElementById('progPct').textContent = pct + '%';
+    document.getElementById('progMsg').textContent = msg;
+  };
+  setProg(0, 'Mengirim file');
+  const timer = setInterval(async () => {
+    try {
+      const p = await (await fetch('/api/progress/' + job)).json();
+      setProg(p.pct, p.msg);
+    } catch (e) {}
+  }, 700);
   try {
     const res = await fetch('/api/compare', {method: 'POST', body: fd});
     const data = await res.json();
@@ -228,6 +249,7 @@ document.getElementById('compareBtn').onclick = async () => {
   } catch (e) {
     document.getElementById('error').textContent = e.message;
   } finally {
+    clearInterval(timer);
     document.getElementById('loading').hidden = true;
   }
 };
